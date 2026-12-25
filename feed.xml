@@ -1,0 +1,188 @@
+<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>Abhishek Thakur — Writing</title><link>https://abhishekthakur7.github.io/writing/</link><description>Abhishek Thakur, Senior Software Engineer at SailPoint in Pune. Backend engineering: Java, Spring Boot, microservices and event-driven systems.</description><language>en</language><item><title>Postgres as a job queue: what SKIP LOCKED gets you, and where it stops</title><link>https://abhishekthakur7.github.io/writing/postgres-as-a-job-queue/</link><guid isPermaLink="true">https://abhishekthakur7.github.io/writing/postgres-as-a-job-queue/</guid><pubDate>Wed, 02 Sep 2026 00:00:00 GMT</pubDate><description>We ran background jobs on Postgres for two years before adding a broker. Here is the table, the query, the numbers, and the three signs that told us it was time to move part of the load elsewhere.</description><content:encoded><![CDATA[<h2>Why not a broker from day one</h2>
+<p>Every job we had started life as a row anyway: an invoice to render, a webhook to deliver, an export to
+build. Putting the job in the same database as the row it concerns buys one thing no broker can offer.
+The job and the business change commit in the same transaction. There is no window in which the invoice
+exists and the “send invoice” job does not.<sup><a href="#fn1" id="fnref1" aria-label="Note 1">1</a></sup></p>
+<p>That property removed a whole category of bugs for us. It also meant one less system to run, back up
+and get paged for.</p>
+<h2>The table</h2>
+<pre><code class="hljs language-sql"><span class="hljs-keyword">create table</span> jobs (
+  id           <span class="hljs-type">bigint</span> generated always <span class="hljs-keyword">as</span> <span class="hljs-keyword">identity</span> <span class="hljs-keyword">primary key</span>,
+  queue        text        <span class="hljs-keyword">not null</span>,
+  payload      jsonb       <span class="hljs-keyword">not null</span>,
+  run_at       timestamptz <span class="hljs-keyword">not null</span> <span class="hljs-keyword">default</span> now(),
+  attempts     <span class="hljs-type">int</span>         <span class="hljs-keyword">not null</span> <span class="hljs-keyword">default</span> <span class="hljs-number">0</span>,
+  max_attempts <span class="hljs-type">int</span>         <span class="hljs-keyword">not null</span> <span class="hljs-keyword">default</span> <span class="hljs-number">5</span>,
+  locked_at    timestamptz,
+  locked_by    text,
+  last_error   text
+);
+
+<span class="hljs-keyword">create</span> index jobs_ready_idx
+  <span class="hljs-keyword">on</span> jobs (queue, run_at)
+  <span class="hljs-keyword">where</span> locked_at <span class="hljs-keyword">is</span> <span class="hljs-keyword">null</span>;
+</code></pre><p>The partial index matters more than anything else here. Workers only ever look for unlocked rows, so the
+index only contains unlocked rows. It stays as small as the backlog, no matter how many jobs are in flight.</p>
+<h2>The dequeue</h2>
+<pre><code class="hljs language-sql"><span class="hljs-keyword">with</span> next <span class="hljs-keyword">as</span> (
+  <span class="hljs-keyword">select</span> id
+  <span class="hljs-keyword">from</span> jobs
+  <span class="hljs-keyword">where</span> queue <span class="hljs-operator">=</span> $<span class="hljs-number">1</span>
+    <span class="hljs-keyword">and</span> run_at <span class="hljs-operator">&lt;=</span> now()
+    <span class="hljs-keyword">and</span> locked_at <span class="hljs-keyword">is</span> <span class="hljs-keyword">null</span>
+  <span class="hljs-keyword">order</span> <span class="hljs-keyword">by</span> run_at
+  limit $<span class="hljs-number">2</span>
+  <span class="hljs-keyword">for</span> <span class="hljs-keyword">update</span> <span class="hljs-keyword">skip</span> locked
+)
+<span class="hljs-keyword">update</span> jobs j
+<span class="hljs-keyword">set</span> locked_at <span class="hljs-operator">=</span> now(),
+    locked_by <span class="hljs-operator">=</span> $<span class="hljs-number">3</span>,
+    attempts  <span class="hljs-operator">=</span> attempts <span class="hljs-operator">+</span> <span class="hljs-number">1</span>
+<span class="hljs-keyword">from</span> next
+<span class="hljs-keyword">where</span> j.id <span class="hljs-operator">=</span> next.id
+returning j.id, j.payload, j.attempts;
+</code></pre><p><code>FOR UPDATE</code> locks the rows the subquery selects. <code>SKIP LOCKED</code> tells every other worker running the same
+statement to step over those rows instead of waiting for them. Ten workers can run this at once and each
+walks away with a different batch. No advisory locks, no leader election.</p>
+<figure class="diagram">
+  <svg
+    viewBox="0 0 372 196"
+    fill="none"
+    role="img"
+    aria-label="Diagram: a jobs table of six rows. Rows one to three are locked and held by worker A; worker B’s identical query skips them and takes rows four to six."
+  >
+    <defs>
+      <pattern
+        id="hatch"
+        width="6"
+        height="6"
+        patternUnits="userSpaceOnUse"
+        patternTransform="rotate(315)"
+      >
+        <line x1="0" y1="0" x2="0" y2="6" stroke="currentColor" opacity="0.3" />
+      </pattern>
+    </defs>
+    <text x="0" y="13" font-size="14" font-style="italic" fill="currentColor">jobs</text>
+    <rect x="1" y="46" width="198" height="72" fill="url(#hatch)" />
+    <g stroke="currentColor">
+      <rect x="0.5" y="22.5" width="199" height="167" />
+      <path d="M.5 46.5h199M.5 70.5h199M.5 94.5h199M.5 118.5h199M.5 142.5h199M.5 166.5h199" />
+      <path d="M208 48.5h5v68h-5M208 120.5h5v68h-5" />
+    </g>
+    <g font-size="12.5" fill="currentColor">
+      <g font-weight="650">
+        <text x="12" y="39">id</text>
+        <text x="96" y="39">state</text>
+        <text x="224" y="80">Worker A</text>
+        <text x="224" y="152">Worker B</text>
+      </g>
+      <text x="12" y="62">1</text>
+      <text x="12" y="86">2</text>
+      <text x="12" y="110">3</text>
+      <text x="12" y="134">4</text>
+      <text x="12" y="158">5</text>
+      <text x="12" y="182">6</text>
+      <text x="96" y="62">locked</text>
+      <text x="96" y="86">locked</text>
+      <text x="96" y="110">locked</text>
+      <text x="96" y="134">ready</text>
+      <text x="96" y="158">ready</text>
+      <text x="96" y="182">ready</text>
+      <text x="224" y="97">holds 1 to 3</text>
+      <text x="224" y="169">skips them, takes 4 to 6</text>
+    </g>
+  </svg>
+  <figcaption>Figure 1. Worker B skips the rows worker A has locked.</figcaption>
+</figure>
+
+<h2>The worker</h2>
+<pre><code class="hljs language-ts"><span class="hljs-keyword">async</span> <span class="hljs-keyword">function</span> <span class="hljs-title function_">work</span>(<span class="hljs-params"><span class="hljs-attr">queue</span>: <span class="hljs-built_in">string</span>, <span class="hljs-attr">handler</span>: <span class="hljs-title class_">Handler</span></span>) {
+  <span class="hljs-keyword">for</span> (;;) {
+    <span class="hljs-keyword">const</span> batch = <span class="hljs-keyword">await</span> <span class="hljs-title function_">dequeue</span>(queue, <span class="hljs-number">10</span>, workerId);
+    <span class="hljs-keyword">if</span> (batch.<span class="hljs-property">length</span> === <span class="hljs-number">0</span>) {
+      <span class="hljs-keyword">await</span> <span class="hljs-title function_">sleep</span>(<span class="hljs-title function_">jitter</span>(<span class="hljs-number">250</span>));
+      <span class="hljs-keyword">continue</span>;
+    }
+    <span class="hljs-keyword">await</span> <span class="hljs-title class_">Promise</span>.<span class="hljs-title function_">all</span>(batch.<span class="hljs-title function_">map</span>(<span class="hljs-function">(<span class="hljs-params">job</span>) =&gt;</span> <span class="hljs-title function_">run</span>(job, handler)));
+  }
+}
+
+<span class="hljs-keyword">async</span> <span class="hljs-keyword">function</span> <span class="hljs-title function_">run</span>(<span class="hljs-params"><span class="hljs-attr">job</span>: <span class="hljs-title class_">Job</span>, <span class="hljs-attr">handler</span>: <span class="hljs-title class_">Handler</span></span>) {
+  <span class="hljs-keyword">try</span> {
+    <span class="hljs-keyword">await</span> <span class="hljs-title function_">handler</span>(job.<span class="hljs-property">payload</span>);
+    <span class="hljs-keyword">await</span> sql<span class="hljs-string">`delete from jobs where id = <span class="hljs-subst">${job.id}</span>`</span>;
+  } <span class="hljs-keyword">catch</span> (err) {
+    <span class="hljs-keyword">const</span> delay = <span class="hljs-title class_">Math</span>.<span class="hljs-title function_">min</span>(<span class="hljs-number">2</span> ** job.<span class="hljs-property">attempts</span> * <span class="hljs-number">1000</span>, <span class="hljs-number">15</span> * <span class="hljs-number">60_000</span>);
+    <span class="hljs-keyword">await</span> sql<span class="hljs-string">`
+      update jobs
+      set locked_at = null,
+          locked_by = null,
+          run_at = now() + <span class="hljs-subst">${delay}</span> * interval &#x27;1 millisecond&#x27;,
+          last_error = <span class="hljs-subst">${<span class="hljs-built_in">String</span>(err)}</span>
+      where id = <span class="hljs-subst">${job.id}</span>`</span>;
+  }
+}
+</code></pre><blockquote>
+<p><strong>Note.</strong> Handlers must be idempotent. A worker can die after the side effect and before the delete,
+and the job will run again. A sweeper clears locks older than five minutes and moves jobs past
+<code>max_attempts</code> to a <code>jobs_dead</code> table.</p>
+</blockquote>
+<h2>The numbers</h2>
+<p>Measured on a db.r6g.xlarge (4 vCPU, 32 GB), Postgres 16, 400-byte payloads, 16 workers, batches of 10.</p>
+<table>
+<thead>
+<tr>
+<th>Backlog</th>
+<th style="text-align:right">Throughput</th>
+<th style="text-align:right">p50 dequeue</th>
+<th style="text-align:right">p99 dequeue</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>10k rows</td>
+<td style="text-align:right">4,200 jobs/s</td>
+<td style="text-align:right">1.8 ms</td>
+<td style="text-align:right">6 ms</td>
+</tr>
+<tr>
+<td>1M rows</td>
+<td style="text-align:right">3,900 jobs/s</td>
+<td style="text-align:right">2.1 ms</td>
+<td style="text-align:right">9 ms</td>
+</tr>
+<tr>
+<td>10M rows</td>
+<td style="text-align:right">3,100 jobs/s</td>
+<td style="text-align:right">3.4 ms</td>
+<td style="text-align:right">31 ms</td>
+</tr>
+</tbody>
+</table>
+<p>For two years our peak was about 200 jobs a second. We had an order of magnitude of headroom and never
+thought about the queue.</p>
+<h2>Where it stops</h2>
+<p>Three things told us the jobs table had reached its limit for one particular workload.</p>
+<ol>
+<li><strong>Dead tuples outpaced autovacuum.</strong> A queue table is the worst case for MVCC: every job is an insert,
+an update or two, and a delete. Once usage events pushed us past 3,000 jobs a second sustained, bloat
+grew faster than autovacuum could reclaim it, even with <code>autovacuum_vacuum_scale_factor = 0.01</code>.
+Dequeue p99 went from 9 ms to 120 ms in a week.</li>
+<li><strong>Fan-out.</strong> A jobs table is a queue, not a log. When three teams wanted to consume the same usage
+events, we were copying rows per consumer.</li>
+<li><strong>Long transactions elsewhere.</strong> An analytics query that holds a snapshot open for twenty minutes stops
+vacuum from removing dead job rows for twenty minutes. The queue pays for a query it has never met.</li>
+</ol>
+<h2>What we did</h2>
+<p>We kept Postgres for transactional jobs: invoices, emails, webhooks, about 200 a second. We moved usage
+events, the 1.2B-a-month firehose, to Kafka. The jobs table is still there, still small, and still the
+first thing I reach for in a new service.</p>
+<hr class="footnotes-sep">
+<section class="footnotes">
+<ol class="footnotes-list">
+<li id="fn1" class="footnote-item"><p>This is the outbox pattern in its simplest form: write the message in the same transaction as the
+state change, and relay it afterwards. <a href="#fnref1" class="footnote-backref">↩︎</a></p>
+</li>
+</ol>
+</section>
+]]></content:encoded></item></channel></rss>

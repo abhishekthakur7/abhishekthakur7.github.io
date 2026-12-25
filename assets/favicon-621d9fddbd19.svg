@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <style>
+    g { stroke: #1a1814 }
+    @media (prefers-color-scheme: dark) { g { stroke: #faf9f7 } }
+  </style>
+  <!-- the site monogram at 0.8 scale inside its own 32-unit box, so a
+       3-unit stroke with square caps has room and nothing is clipped -->
+  <g fill="none" stroke-width="3" stroke-linecap="square" stroke-linejoin="miter">
+    <path d="M3.2 25.6 10.4 6.4l7.2 19.2"/><path d="M5.92 18.4H14.88"/>
+    <path d="M10.4 6.4H28.8"/><path d="M20.8 6.4V25.6"/>
+  </g>
+</svg>
